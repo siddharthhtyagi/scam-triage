@@ -1,2 +1,4 @@
 uagents>=0.27
 requests>=2.31
+dnspython>=2.4
+phonenumbers>=8.13
