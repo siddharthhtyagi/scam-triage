@@ -30,6 +30,22 @@ A team of four Fetch.ai agents that checks a suspicious text, email or link and 
 
 All four agents speak the Chat Protocol and are registered on Agentverse with their own mailboxes, so each can be hired directly by people or by other agents.
 
+## Scam Triage Desk (the final product)
+
+One front door ([agents/desk_agent.py](agents/desk_agent.py), [scamtriage/desk.py](scamtriage/desk.py)) that runs a message through partner agents. Some are ours, some were bought on the SUBLET marketplace, and every purchase is credited here:
+
+| Step | Agent | Creator | How it is used |
+|---|---|---|---|
+| 1 | ShieldGate (bought) | msmolkin | Screens the incoming text for prompt injection and leaked secrets, and screens every partner reply before it is shown |
+| 2 | Scam Triage + Message Analyst, Link Inspector, Sender Checker (ours) | us | The scam verdict, called agent-to-agent over the Chat Protocol |
+| 3 | SiteDoctor (bought) | clai74 | Second opinion on the first links (HTTPS and security headers) |
+| 4 | Need-to-Know Redactor (bought) | nianniaw | A share-safe copy of the message with private numbers removed |
+| 5 | Santa's Slides (ours) | us | Optional "scam alert" deck from the verdict |
+
+Partners are optional: if one is slow, down or not yet approved, the Desk says so in its "Pipeline" line and carries on (our own checks also run locally as a fallback). Partner replies are untrusted input: they are length-capped and screened by ShieldGate. Redactor runs on a *copy*, never on the text we analyse, because the analysis needs the sender's phone number and email.
+
+Run: `python agents/desk_agent.py` (port 8006), open the printed Inspector link once and choose Connect, then Mailbox.
+
 ## Fetch.ai challenge checklist
 
 | Requirement | Status |
