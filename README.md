@@ -1,13 +1,13 @@
 # Scam Triage: "Is this legit?"
 
-A team of three Fetch.ai agents that checks a suspicious text, email or link and returns a verdict **backed by real checks**, not a chatbot's opinion. People find it in ASI:One, paste a message, and get: what it looks like, the evidence, what to do now, what to do if they already clicked or paid, and where to report it.
+A team of four Fetch.ai agents that checks a suspicious text, email or link and returns a verdict **backed by real checks**, not a chatbot's opinion. People find it in ASI:One, paste a message, and get: what it looks like, the evidence, what to do now, what to do if they already clicked or paid, and where to report it.
 
 > It never says a message is "safe". It reports what it found, and what it could not check.
 
 ## The agents
 
 ```
- You (ASI:One chat)
+ You (ASI:One / Agentverse chat)
         │  Chat Protocol
         ▼
  ┌────────────────────┐  AnalyzeMessageRequest   ┌──────────────────────────┐
@@ -15,23 +15,27 @@ A team of three Fetch.ai agents that checks a suspicious text, email or link and
  │  (front agent)     │                          │ tactics, named patterns  │
  │  orchestrates,     │  InspectLinksRequest     ├──────────────────────────┤
  │  scores, explains  │ ───────────────────────► │ Scam Link Inspector      │
- └────────────────────┘                          │ DNS · RDAP age · redirects│
-        ▲  falls back to local checks            │ TLS · lookalikes · forms │
+ │                    │                          │ DNS · RDAP age · redirects│
+ │                    │  SenderCheckRequest      │ TLS · lookalikes · forms │
+ │                    │ ───────────────────────► ├──────────────────────────┤
+ └────────────────────┘                          │ Scam Sender Checker      │
+        ▲  falls back to local checks            │ email · domain · phone   │
         └─ if a specialist is down               └──────────────────────────┘
 ```
 
-- **Scam Triage** (the one users talk to): extracts links, *hires* both specialists in parallel over typed agent-to-agent messages, combines their findings, applies hard-override rules (e.g. gift-card demands), and writes the report. If a specialist doesn't answer it degrades gracefully, says so in the report, and still returns a verdict.
+- **Scam Triage** (the one users talk to): extracts links, emails and phone numbers, *hires* all three specialists in parallel over typed agent-to-agent messages, combines their findings, applies hard-override rules (e.g. gift-card demands), and writes the report. If a specialist doesn't answer it degrades gracefully, says so in the report, and still returns a verdict.
 - **Scam Message Analyst**: 17 transparent tactic detectors (urgency, threats, credential/OTP requests, gift-card/crypto/wire demands, impersonation, fake prizes, delivery-fee and toll texts, job "tasks", romance openers, family emergencies, boss impersonation, ...) and 9 named scam patterns. Every hit shows the exact words that triggered it.
 - **Scam Link Inspector**: static lookalike analysis (misspelled brands incl. `0/1/rn/vv` swaps, `brand.com.evil.xyz` decoys, punycode and mixed alphabets, `google.com@evil.ru`, raw IPs, shorteners, risky endings) plus live checks: DNS, **domain age via RDAP**, **redirect chain**, **TLS certificate validity**, and a **page peek** for password forms posting to another site. Each check reports its own status, so one failure never hides the others.
+- **Scam Sender Checker**: who is behind the message? For an email address, domain or phone number: lookalike and misspelled brand domains, a company name on a free email service (`paypal.support@gmail.com`), brand names stuffed before the `@`, disposable-mail providers, whether the domain can receive mail at all, SPF/DMARC records, domain age (RDAP); for phone numbers validity, country, line type (premium-rate, VoIP) and a mismatch with the claimed company's country. Public DNS and registry lookups only; nothing is ever emailed or called. Also hireable on its own for any pipeline that handles outreach or sign-ups.
 
-The Message Analyst and Link Inspector also speak the Chat Protocol. By default they run on a local endpoint and are hired by Triage on the same machine. To list them on Agentverse so anyone can hire them directly, build them with `build(specialists="mailbox")` and run each in its own process.
+All four agents speak the Chat Protocol and are registered on Agentverse with their own mailboxes, so each can be hired directly by people or by other agents.
 
 ## Fetch.ai challenge checklist
 
 | Requirement | Status |
 |---|---|
-| Agents on Agentverse | Triage built with `mailbox=True` and a published description/README. **You connect it with the Inspector link on first run** (see below) |
-| Agent Chat Protocol | Implemented on all three agents (`chat_protocol_spec`, `publish_manifest=True`) |
+| Agents on Agentverse | All four agents (`mailbox=True`, published descriptions/READMEs). **Connect each once with its Inspector link on first run** (see below) |
+| Agent Chat Protocol | Implemented on all four agents (`chat_protocol_spec`, `publish_manifest=True`) |
 | Multi-agent orchestration | Triage → Message Analyst + Link Inspector, typed request/response, parallel, with fallback |
 | Tool execution | Real DNS/RDAP/HTTP/TLS checks, not LLM guesses |
 | Whole workflow in one ASI:One conversation | Paste → verdict + next steps, no external site needed |
@@ -56,17 +60,17 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```bash
 .venv/bin/python agents/run_all.py
 ```
-This starts two processes: the **Scam Triage** agent on port 8001 (the one users talk to) and the **Message Analyst + Link Inspector** on port 8002 (hired by Triage over a local endpoint). Triage prints an **Inspector** link. Open it, sign in to Agentverse, click **Connect → Mailbox**, and the agent is reachable through Agentverse and ASI:One while your machine stays on. Find *Scam Triage* in ASI:One or the Agentverse chat and paste a message.
+This starts four processes, one per agent: Scam Triage (port 8001, the one users talk to), Message Analyst (8002), Link Inspector (8003) and Sender Checker (8004). Each prints an **Inspector** link. Open it, sign in to Agentverse, click **Connect → Mailbox**, and the agent is reachable through Agentverse and ASI:One while your machine stays on. Triage reaches its specialists by their agent addresses, over the same network, and falls back to local checks if one doesn't answer. Find *Scam Triage* in ASI:One or the Agentverse chat and paste a message.
 
-(Why separate processes: the Inspector asks one port for one agent's info, so the agent you connect needs its own port. To also list the specialists on Agentverse, build them with `build(specialists="mailbox")` and run each in its own process.)
+(Each agent needs its own process and port because the Inspector asks one port for one agent's info. `agents/run_agent.py <triage|message|link|sender>` runs a single one.)
 
-Seeds (agent identities) are generated into `.seeds` (git-ignored). Override with `SEED_TRIAGE`, `SEED_MESSAGE`, `SEED_LINK`; change ports with `AGENT_BASE_PORT`.
+Seeds (agent identities) are generated into `.seeds` (git-ignored). Override with `SEED_TRIAGE`, `SEED_MESSAGE`, `SEED_LINK`, `SEED_SENDER`; change ports with `AGENT_BASE_PORT`.
 
 ## Test it
 
 ```bash
 .venv/bin/pip install -r requirements-dev.txt
-.venv/bin/python -m pytest tests -q          # 33 tests, about 80 s
+.venv/bin/python -m pytest tests -q          # 50 tests, about 2 min
 .venv/bin/python tests/agent_flow.py full    # real Chat Protocol conversation, specialists hired
 .venv/bin/python tests/agent_flow.py nospecialists   # specialists down: must degrade gracefully
 ```
@@ -90,4 +94,4 @@ Inspecting hostile links is risky, so:
 ASI:One interactive cards (e.g. "Report this" / "Check another"), Payment Protocol for a paid "deep scan" tier, more languages, a bigger brand list, and an optional LLM second opinion on ambiguous wording.
 
 ## Layout
-`scamtriage/` detection core · `agents/` the three uAgents · `tests/` · `examples/`
+`scamtriage/` detection core · `agents/` the four uAgents · `tests/` · `examples/`

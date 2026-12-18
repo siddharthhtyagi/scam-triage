@@ -20,16 +20,19 @@ from app import build  # noqa: E402
 mode = sys.argv[1] if len(sys.argv) > 1 else "full"
 SCAM = "Your PayPal account is locked! Verify your password within 24 hours: hxxps://paypa1-secure-login[.]xyz/verify"
 BENIGN = "Hi Sam, your dentist appointment is tomorrow at 3pm. Reply C to confirm."
+SENDER = "Chase alert: unusual login. Call +234 802 000 0000 or email chase.security@gmail.com or your account will be closed."
 degraded = mode == "nospecialists"
 
 STEPS = [
     ("hi", lambda t: "Scam Triage" in t),
     (SCAM, lambda t: "LIKELY A SCAM" in t and "paypa1-secure-login[.]xyz" in t and "https://" not in t
         and (("didn't answer" in t) if degraded else ("didn't answer" not in t))),
+    (SENDER, lambda t: "LIKELY A SCAM" in t and "free email service" in t and "Nigeria" in t
+        and (("Sender Checker agent didn't answer" in t) if degraded else ("didn't answer" not in t))),
     (BENIGN, lambda t: "NO CLEAR RED FLAGS FOUND" in t),
 ]
 
-triage, msg_agent, link_agent = build(local_only=True, live=False)
+triage, msg_agent, link_agent, sender_agent = build(local_only=True, live=False)
 client = Agent(name="test-client", seed="client-seed-for-tests-0001")
 proto = Protocol(spec=chat_protocol_spec)
 state = {"i": 0, "acks": 0}
@@ -73,6 +76,6 @@ async def _go(ctx: Context):
 
 threading.Timer(120, lambda: (print("TIMEOUT", flush=True), os._exit(2))).start()
 bureau = Bureau(port=8010)
-for a in ((triage, client) if degraded else (triage, msg_agent, link_agent, client)):
+for a in ((triage, client) if degraded else (triage, msg_agent, link_agent, sender_agent, client)):
     bureau.add(a)
 bureau.run()

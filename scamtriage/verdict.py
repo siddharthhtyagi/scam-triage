@@ -5,6 +5,7 @@ from .brands import DISPLAY
 from .extract import extract_entities, extract_urls
 from .link_inspect import inspect_url
 from .message_signals import analyze_message
+from .sender_inspect import format_results, inspect_many  # noqa: F401
 
 HARD_LINK_IDS = {"brand_lookalike", "brand_subdomain_trick", "mixed_script", "userinfo_trick", "form_posts_elsewhere"}
 LEVELS = [(0.75, "LIKELY A SCAM", "🚨"), (0.45, "SUSPICIOUS", "⚠️"), (0.2, "SOME RED FLAGS", "🟡"), (0.0, "NO CLEAR RED FLAGS FOUND", "🟢")]
@@ -13,11 +14,34 @@ REPORT_HOW = ("**Report it:** US: forward texts to 7726 and report at reportfrau
               "UK: forward texts to 7726, email report@phishing.gov.uk · India: call 1930 or visit cybercrime.gov.in")
 
 
-def combine(msg: dict, links: list[dict]) -> tuple[float, list[str]]:
+NOISY_PHONE_IDS = {"invalid_number", "unparseable"}  # numbers pulled out of free text are often order IDs, not phones
+
+
+def clean_senders(senders: list[dict] | None) -> list[dict]:
+    out = []
+    for r in senders or []:
+        sig = [s for s in r["signals"] if not (r["kind"] == "phone" and s["id"] in NOISY_PHONE_IDS)]
+        out.append({**r, "signals": sig, "score": _rescore(sig, r["score"], len(sig) != len(r["signals"]))})
+    return out
+
+
+def _rescore(sig: list[dict], old: float, changed: bool) -> float:
+    if not changed:
+        return old
+    p = 1.0
+    for s in sig:
+        p *= 1 - s["weight"]
+    return round(1 - p, 2)
+
+
+def combine(msg: dict, links: list[dict], senders: list[dict] | None = None) -> tuple[float, list[str]]:
     m = msg["score"]
     l = max([x["score"] for x in links], default=0.0)
-    overall = 1 - (1 - m) * (1 - l)
+    sn = max([x["score"] for x in senders or []], default=0.0)
+    overall = 1 - (1 - m) * (1 - l) * (1 - sn)
     why = []
+    if sn >= 0.75:
+        overall = max(overall, 0.8); why.append("the sender's address or number doesn't match who it claims to be")
     ids = {s["id"] for s in msg["signals"]}
     link_ids = {s["id"] for x in links for s in x["signals"]}
     non_official = [x for x in links if "official_brand" not in x["facts"]]
@@ -61,8 +85,9 @@ def _actions(msg: dict, links: list[dict], level: str) -> list[str]:
     return acts
 
 
-def build_report(msg: dict, links: list[dict], entities: dict, notes: list[str] | None = None) -> dict:
-    score, forced = combine(msg, links)
+def build_report(msg: dict, links: list[dict], entities: dict, notes: list[str] | None = None, senders: list[dict] | None = None) -> dict:
+    senders = clean_senders(senders)
+    score, forced = combine(msg, links, senders)
     level, icon = level_of(score)
     risk = round(score * 100)
     L = [f"## {icon} {level}  ·  risk {risk}/100"]
@@ -74,6 +99,10 @@ def build_report(msg: dict, links: list[dict], entities: dict, notes: list[str] 
         for s in sorted(x["signals"], key=lambda z: -z["weight"]):
             if s["weight"] > 0 and len(ev) < 6:
                 ev.append(f"🔗 **{s['title']}**: {s['detail']}")
+    for x in senders:
+        for s in x["signals"][:2]:
+            if s["weight"] > 0:
+                ev.append(f"📇 **{s['title']}**" + (f": {s['detail']}" if s["detail"] else ""))
     for s in sorted(msg["signals"], key=lambda z: -z["weight"])[:4]:
         ev.append(f"💬 **{s['title']}**: “{s['evidence']}”. {s['why']}")
     good = [f"✅ {s['title']}: {s['detail']}" for x in links for s in x["signals"] if s["weight"] == 0 and s["severity"] == "info"][:2]
@@ -97,21 +126,39 @@ def build_report(msg: dict, links: list[dict], entities: dict, notes: list[str] 
         c = x["checks"]
         parts = [f"{k} {'✓' if v.startswith('ok') or v.startswith('skipped') else '✗'}" for k, v in c.items() if k not in ("static",)]
         chk.append(f"Link {i} ({x['host'] or '?'}): " + ", ".join(parts))
-    if entities.get("phones") or entities.get("emails"):
+    for i, x in enumerate(senders, 1):
+        parts = [f"{k} {'✓' if v.startswith('ok') or v.startswith('skipped') else '✗'}" for k, v in x["checks"].items()]
+        chk.append(f"Sender {i} ({x['item']}): " + ", ".join(parts))
+    if (entities.get("phones") or entities.get("emails")) and not senders:
         chk.append("Found contact details (" + ", ".join((entities["phones"] + entities["emails"])[:3]) + "). I can't verify who owns them.")
     if notes:
         chk += [f"⚠️ {n}" for n in notes]
     L.append("\n**What I checked**\n" + "\n".join(f"- {c}" for c in chk))
     L.append("\n_Automated assessment from visible signals, not a guarantee. When in doubt, verify with the real company yourself. Addresses are written like example[.]com so they can't be clicked by accident._")
     text = "\n".join(L)
+    text = _defang_senders(text, senders)
     hosts = sorted({d for x in links for d in (x["host"], x["registered_domain"], x["facts"].get("final_domain", "")) if d and "." in d}, key=len, reverse=True)
     for d in hosts:
         text = text.replace(d, d.replace(".", "[.]"))
     return {"level": level, "risk": risk, "text": text, "forced": forced}
 
 
+def _defang_senders(text: str, senders: list[dict]) -> str:
+    for x in senders:
+        for d in {x["facts"].get("domain", ""), x["facts"].get("registered_domain", ""), x["item"] if x["kind"] != "phone" else ""}:
+            if d and "." in d:
+                text = text.replace(d, d.replace(".", "[.]"))
+    return text
+
+
+def sender_items(entities: dict, limit: int = 4) -> list[str]:
+    return (entities.get("emails", []) + entities.get("phones", []))[:limit]
+
+
 def triage(text: str, live: bool = True, max_links: int = 4) -> dict:
     """In-process pipeline (used by the CLI, tests, and as the agents' fallback)."""
     msg = analyze_message(text)
     links = [inspect_url(u, live=live) for u in extract_urls(text, limit=max_links)]
-    return build_report(msg, links, extract_entities(text))
+    ents = extract_entities(text)
+    senders = inspect_many(sender_items(ents), claimed=text[:600], live=live)
+    return build_report(msg, links, ents, senders=senders)

@@ -17,3 +17,14 @@ class InspectLinksRequest(Model):
 
 class InspectLinksResponse(Model):
     results_json: str
+
+
+class SenderCheckRequest(Model):
+    items: list[str]          # email addresses, domains or phone numbers
+    claimed: str = ""         # who the sender claims to be (or the message text)
+    home_region: str = "US"   # where you expect a local number to be from
+    live: bool = True
+
+
+class SenderCheckResponse(Model):
+    results_json: str

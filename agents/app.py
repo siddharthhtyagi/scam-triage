@@ -1,4 +1,4 @@
-"""Three cooperating uAgents. Only the Triage agent needs to be found by users; the specialists are also hireable."""
+"""Four cooperating uAgents. Only the Triage agent needs to be found by users; the specialists are also hireable."""
 from __future__ import annotations
 
 import asyncio
@@ -23,8 +23,10 @@ from scamtriage.link_inspect import inspect_url  # noqa: E402
 from scamtriage.message_signals import analyze_message  # noqa: E402
 from scamtriage.models import (  # noqa: E402
     AnalyzeMessageRequest, AnalyzeMessageResponse, InspectLinksRequest, InspectLinksResponse,
+    SenderCheckRequest, SenderCheckResponse,
 )
-from scamtriage.verdict import build_report  # noqa: E402
+from scamtriage.sender_inspect import format_results, inspect_many  # noqa: E402
+from scamtriage.verdict import build_report, sender_items  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_TEXT = 6000
@@ -37,7 +39,7 @@ WELCOME = ("👋 I'm **Scam Triage**. Paste a suspicious text, email or link and
 def _seeds() -> dict:
     f = ROOT / ".seeds"
     data = json.loads(f.read_text()) if f.exists() else {}
-    for k in ("triage", "message", "link"):
+    for k in ("triage", "message", "link", "sender"):
         data.setdefault(k, os.getenv(f"SEED_{k.upper()}") or secrets.token_hex(24))
     f.write_text(json.dumps(data))
     f.chmod(0o600)
@@ -60,7 +62,7 @@ async def _ack(ctx: Context, sender: str, msg: ChatMessage):
 
 
 def build(local_only: bool = False, live: bool = True, specialists: str = "local", only=None):
-    """Create (triage, message_agent, link_agent).
+    """Create (triage, message_agent, link_agent, sender_agent).
 
     local_only=True   : no mailbox, no registration (tests; run all in one Bureau)
     specialists="local"   : specialists reachable at a local endpoint (Triage hires them on this machine)
@@ -86,7 +88,15 @@ def build(local_only: bool = False, live: bool = True, specialists: str = "local
     link_agent = make("Scam Link Inspector", seeds["link"], base_port + 2,
                       "Inspects links for lookalike domains, redirects, domain age, TLS validity and password forms. Never renders pages.", "link.md")
 
+    sender_agent = make("Scam Sender Checker", seeds["sender"], base_port + 3,
+                        "Checks an email address, domain or phone number: lookalike domains, free-email impersonation, DNS/SPF/DMARC, domain age, phone line type and country. Public records only.", "sender.md")
+
     # ---------------- specialists: typed protocol (agent-to-agent) ----------------
+    @sender_agent.on_message(SenderCheckRequest, replies=SenderCheckResponse)
+    async def _sender_check(ctx: Context, sender: str, req: SenderCheckRequest):
+        res = await asyncio.to_thread(inspect_many, req.items[:5], req.claimed[:600], req.live, req.home_region)
+        await ctx.send(sender, SenderCheckResponse(results_json=json.dumps(res)))
+
     @msg_agent.on_message(AnalyzeMessageRequest, replies=AnalyzeMessageResponse)
     async def _analyze(ctx: Context, sender: str, req: AnalyzeMessageRequest):
         res = analyze_message(req.text[:MAX_TEXT])
@@ -98,7 +108,7 @@ def build(local_only: bool = False, live: bool = True, specialists: str = "local
         await ctx.send(sender, InspectLinksResponse(results_json=json.dumps(list(res))))
 
     # ---------------- specialists: Chat Protocol (people / ASI:One / other agents) ----------------
-    mproto, lproto = Protocol(spec=chat_protocol_spec), Protocol(spec=chat_protocol_spec)
+    mproto, lproto, sproto = (Protocol(spec=chat_protocol_spec) for _ in range(3))
 
     @mproto.on_message(ChatMessage)
     async def _m_chat(ctx: Context, sender: str, msg: ChatMessage):
@@ -125,6 +135,22 @@ def build(local_only: bool = False, live: bool = True, specialists: str = "local
             out += [f"- {s['title']}: {s['detail']}" for s in sorted(r["signals"], key=lambda z: -z["weight"])[:5]] or ["- Nothing suspicious found."]
         await ctx.send(sender, _reply("\n".join(out).replace("://", "[://]")))
 
+    @sproto.on_message(ChatMessage)
+    async def _s_chat(ctx: Context, sender: str, msg: ChatMessage):
+        await _ack(ctx, sender, msg)
+        text = _text_of(msg)
+        ents = extract_entities(text)
+        items = sender_items(ents, limit=5) or [t.strip(" ,;") for t in text.split() if "." in t and "/" not in t][:5]
+        if not items:
+            await ctx.send(sender, _reply("Send me an email address, a domain or a phone number to check. Add who it claims to be, e.g. `PayPal support: help@paypa1-secure.com`."))
+            return
+        res = await asyncio.to_thread(inspect_many, items, text[:600], live)
+        await ctx.send(sender, _reply(format_results(res)))
+
+    @sproto.on_message(ChatAcknowledgement)
+    async def _s_ack(ctx: Context, sender: str, msg: ChatAcknowledgement):
+        pass
+
     @mproto.on_message(ChatAcknowledgement)
     async def _m_ack(ctx: Context, sender: str, msg: ChatAcknowledgement):
         pass
@@ -135,6 +161,7 @@ def build(local_only: bool = False, live: bool = True, specialists: str = "local
 
     msg_agent.include(mproto, publish_manifest=True)
     link_agent.include(lproto, publish_manifest=True)
+    sender_agent.include(sproto, publish_manifest=True)
 
     # ---------------- front agent ----------------
     tproto = Protocol(spec=chat_protocol_spec)
@@ -187,8 +214,22 @@ def build(local_only: bool = False, live: bool = True, specialists: str = "local
                 notes.append("Link Inspector agent didn't answer, so I inspected the links locally.")
                 return list(await asyncio.gather(*[asyncio.to_thread(inspect_url, u, live) for u in urls]))
 
-        msg_res, link_res = await asyncio.gather(get_msg(), get_links())
-        report = build_report(msg_res, link_res, extract_entities(text), notes)
+        ents = extract_entities(text)
+        items = sender_items(ents)
+
+        async def get_senders():
+            if not items:
+                return []
+            try:
+                r = await hire(ctx, sender_agent.address, SenderCheckRequest(items=items, claimed=text[:600], live=live), SenderCheckResponse, timeout=25)
+                return json.loads(r.results_json)
+            except Exception as e:
+                ctx.logger.warning(f"sender agent unavailable ({e}); checking locally")
+                notes.append("Sender Checker agent didn't answer, so I checked the sender locally.")
+                return await asyncio.to_thread(inspect_many, items, text[:600], live)
+
+        msg_res, link_res, sender_res = await asyncio.gather(get_msg(), get_links(), get_senders())
+        report = build_report(msg_res, link_res, ents, notes, senders=sender_res)
         await ctx.send(sender, _reply(report["text"]))
 
     @tproto.on_message(ChatAcknowledgement)
@@ -199,8 +240,8 @@ def build(local_only: bool = False, live: bool = True, specialists: str = "local
     if only:  # this process runs only some agents: drop the others from the in-process dispatcher,
         # otherwise messages to them are delivered to unstarted local copies and time out
         from uagents.dispatch import dispatcher
-        keep = {a.address for a in (triage, msg_agent, link_agent) if a.name in only}
-        for a in (triage, msg_agent, link_agent):
+        keep = {a.address for a in (triage, msg_agent, link_agent, sender_agent) if a.name in only}
+        for a in (triage, msg_agent, link_agent, sender_agent):
             if a.address not in keep:
                 dispatcher.unregister(a.address, a)
-    return triage, msg_agent, link_agent
+    return triage, msg_agent, link_agent, sender_agent
