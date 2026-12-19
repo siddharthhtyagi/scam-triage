@@ -57,13 +57,27 @@ def shield_line(shield: dict | None) -> str:
     return f"🛡️ **Input screen (ShieldGate):** clean (reliability {shield['score']}/100, signed receipt)."
 
 
+def summarize_audit(body: str | None) -> str | None:
+    """SiteDoctor replies are long markdown reports. Keep one readable line (and say plainly when the site can't be reached)."""
+    if not body:
+        return None
+    low = body.lower()
+    if any(k in low for k in ("unreachable", "audit failed", "nameresolution", "failed to resolve", "name or service not known")):
+        return "could not reach the site (the domain doesn't resolve). A link that goes nowhere is itself a warning sign."
+    m = re.search(r"(\d{1,3})\s*/\s*100", body)
+    text = re.sub(r"[#*_`>|-]+", " ", body)
+    text = re.sub(r"\s+", " ", text).strip()
+    first = re.split(r"(?<=[.!?])\s", text)[0][:200]
+    return (f"Launch-readiness score {m.group(1)}/100. " if m else "") + first
+
+
 def site_section(audits: list[tuple[str, str | None]]) -> str:
     if not audits:
         return ""
     out = ["🌐 **Second opinion on the link(s) (SiteDoctor):**"]
     for url, body in audits:
         shown = url.replace("http", "hxxp").replace(".", "[.]")
-        out.append(f"- `{shown}`: " + (body.replace("\n", " ") if body else "no usable answer (skipped)."))
+        out.append(f"- `{shown}`: " + (summarize_audit(body) or "no usable answer (skipped)."))
     out.append("_SiteDoctor grades website quality (HTTPS, headers), not honesty; a polished site can still be a scam._")
     return "\n".join(out)
 

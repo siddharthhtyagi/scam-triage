@@ -37,3 +37,11 @@ def test_assemble_degrades_and_defangs():
     assert "unavailable" in txt and "Pipeline" in txt and "Safe-to-share" not in txt
     full = desk.assemble("T", {"safe": True, "quarantined": False, "flags": [], "score": 90, "sanitized": "", "signed": True}, [], "call me at [REDACTED]", {"ShieldGate": "ok"})
     assert "clean" in full and "Safe-to-share" in full and "[REDACTED]" in full
+
+
+def test_summarize_audit_unreachable_and_scored():
+    bad = "## SiteDoctor Live Audit Report ### Website Audit Failed - Error: NameResolutionError Failed to resolve 'x.help' ..."
+    assert "doesn't resolve" in desk.summarize_audit(bad)
+    ok = "## Report\nLaunch Readiness Score: 72 / 100. HTTPS is on but CSP is missing."
+    assert desk.summarize_audit(ok).startswith("Launch-readiness score 72/100.")
+    assert desk.summarize_audit(None) is None

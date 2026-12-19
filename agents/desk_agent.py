@@ -65,6 +65,7 @@ def build(port: int | None = None, mailbox: bool = True, triage_addr: str | None
     triage_addr = triage_addr or triage_address()
     pending: dict[str, tuple[asyncio.Future, list[str]]] = {}
     locks: dict[str, asyncio.Lock] = {}
+    background: set[asyncio.Task] = set()
     last_seen: dict[str, float] = {}
     proto = Protocol(spec=chat_protocol_spec)
 
@@ -88,6 +89,61 @@ def build(port: int | None = None, mailbox: bool = True, triage_addr: str | None
             return None
         shield = await asyncio.to_thread(desk.shield_check, txt)
         return desk.clean_partner_reply(txt, shield)
+
+    async def process(ctx: Context, sender: str, text: str):
+        """The whole pipeline. Runs as a background task: uAgents handles messages one at a time, so waiting for
+        partner replies inside the handler would block those very replies."""
+        await ctx.send(sender, _reply("🧰 On it. Screening, checking links, running the scam agents. This takes up to a minute…"))
+        steps: dict[str, str] = {}
+        urls = [u for u in extract_urls(text, limit=2) if u.lower().startswith("http")]
+
+        t0 = time.monotonic()
+
+        def log(msg: str):
+            print(f"[desk {time.monotonic() - t0:5.1f}s] {msg}", flush=True)
+
+        async def capped(name: str, coro, limit: float, default):
+            try:
+                r = await asyncio.wait_for(coro, limit)
+                log(f"{name} done")
+                return r
+            except Exception as e:  # noqa: BLE001  (a stuck partner must never block the answer)
+                log(f"{name} failed: {type(e).__name__} {e}")
+                return default
+
+        async def do_shield():
+            r = await asyncio.to_thread(desk.shield_check, text)
+            steps["ShieldGate"] = "ok" if r else "failed"
+            return r
+
+        async def do_triage():
+            r = await ask_agent(ctx, triage_addr, text, 75)
+            if r:
+                steps["Triage agent"] = "ok"
+                return r
+            steps["Triage agent"] = "fallback"
+            rep = await asyncio.to_thread(local_triage, text, True)
+            return rep["text"] + "\n\n_(The Triage agent was slow, so I ran the same checks locally.)_"
+
+        async def do_site(url: str):
+            r = await screened(await ask_agent(ctx, desk.SITEDOCTOR_ADDR, f"Audit {url}", 45))
+            return url, r
+
+        async def do_redact():
+            r = await screened(await ask_agent(ctx, desk.REDACTOR_ADDR, text, 30))
+            steps["Redactor"] = "ok" if r else "skipped"
+            return r
+
+        log("start")
+        shield, triage_text, audits, redacted = await asyncio.gather(
+            capped("ShieldGate", do_shield(), 25, None),
+            capped("Triage", do_triage(), 150, "_(The Triage step took too long; no verdict this time. Please try again.)_"),
+            capped("SiteDoctor", asyncio.gather(*[do_site(u) for u in urls]), 60, []),
+            capped("Redactor", do_redact(), 40, None))
+        if urls:
+            steps["SiteDoctor"] = "ok" if any(b for _, b in audits) else "skipped"
+        ordered = {k: steps[k] for k in ("ShieldGate", "Triage agent", "SiteDoctor", "Redactor") if k in steps}
+        await ctx.send(sender, _reply(desk.assemble(triage_text, shield, list(audits), redacted, ordered), end=True))
 
     @proto.on_message(ChatMessage)
     async def _chat(ctx: Context, sender: str, msg: ChatMessage):
@@ -115,39 +171,16 @@ def build(port: int | None = None, mailbox: bool = True, triage_addr: str | None
             return
         last_seen[sender] = now
         text = text[:MAX_TEXT]
-        await ctx.send(sender, _reply("🧰 On it. Screening, checking links, running the scam agents. This takes up to a minute…"))
-        steps: dict[str, str] = {}
-        urls = [u for u in extract_urls(text, limit=2) if u.lower().startswith("http")]
+        task = asyncio.create_task(guarded(ctx, sender, text))
+        background.add(task)
+        task.add_done_callback(background.discard)
 
-        async def do_shield():
-            r = await asyncio.to_thread(desk.shield_check, text)
-            steps["ShieldGate"] = "ok" if r else "failed"
-            return r
-
-        async def do_triage():
-            r = await ask_agent(ctx, triage_addr, text, 75)
-            if r:
-                steps["Triage agent"] = "ok"
-                return r
-            steps["Triage agent"] = "fallback"
-            rep = await asyncio.to_thread(local_triage, text, True)
-            return rep["text"] + "\n\n_(The Triage agent was slow, so I ran the same checks locally.)_"
-
-        async def do_site(url: str):
-            r = await screened(await ask_agent(ctx, desk.SITEDOCTOR_ADDR, f"Audit {url}", 45))
-            return url, r
-
-        async def do_redact():
-            r = await screened(await ask_agent(ctx, desk.REDACTOR_ADDR, text, 30))
-            steps["Redactor"] = "ok" if r else "skipped"
-            return r
-
-        shield, triage_text, audits, redacted = await asyncio.gather(
-            do_shield(), do_triage(), asyncio.gather(*[do_site(u) for u in urls]), do_redact())
-        if urls:
-            steps["SiteDoctor"] = "ok" if any(b for _, b in audits) else "skipped"
-        ordered = {k: steps[k] for k in ("ShieldGate", "Triage agent", "SiteDoctor", "Redactor") if k in steps}
-        await ctx.send(sender, _reply(desk.assemble(triage_text, shield, list(audits), redacted, ordered), end=True))
+    async def guarded(ctx: Context, sender: str, text: str):
+        try:
+            await process(ctx, sender, text)
+        except Exception as e:  # noqa: BLE001
+            print(f"[desk] pipeline error: {type(e).__name__} {e}", flush=True)
+            await ctx.send(sender, _reply("Sorry, something went wrong while checking that message. Please try again.", end=True))
 
     @proto.on_message(ChatAcknowledgement)
     async def _ack(ctx: Context, sender: str, msg: ChatAcknowledgement):
